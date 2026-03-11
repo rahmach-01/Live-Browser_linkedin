@@ -1,4 +1,5 @@
 import asyncio
+import sys
 import threading
 from playwright.async_api import async_playwright
 import base64
@@ -7,7 +8,11 @@ import os
 
 class BrowserManager:
     def __init__(self, session_file=None):
-        self.loop = asyncio.new_event_loop()
+        # On Windows, subprocess creation requires ProactorEventLoop (SelectorEventLoop raises NotImplementedError).
+        if sys.platform == "win32":
+            self.loop = asyncio.ProactorEventLoop()
+        else:
+            self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
         
@@ -141,15 +146,51 @@ class BrowserManager:
             print(f"Type error: {e}")
             return None
 
+    async def _scroll_async(self, direction: str):
+        """Scroll using multiple strategies so it works on SPAs (e.g. LinkedIn) that use inner scroll containers."""
+        step = 800
+        down = direction == "down"
+        delta = step if down else -step
+        # 1) Mouse wheel at center of viewport – many SPAs (e.g. LinkedIn) handle this
+        try:
+            await self.page.mouse.move(500, 400)
+            await self.page.mouse.wheel(0, delta)
+            await asyncio.sleep(0.1)
+            await self.page.mouse.wheel(0, delta)
+            await asyncio.sleep(0.15)
+        except Exception:
+            pass
+        # 2) Keyboard Page Down/Up – fallback when wheel isn't enough
+        try:
+            key = "PageDown" if down else "PageUp"
+            for _ in range(2):
+                await self.page.keyboard.press(key)
+                await asyncio.sleep(0.15)
+        except Exception:
+            pass
+        # 3) Scroll document and main container via JS (LinkedIn inner scroll containers)
+        try:
+            await self.page.evaluate(
+                """([step, down]) => {
+                    const d = down ? step : -step;
+                    const el = document.scrollingElement || document.documentElement;
+                    if (el) el.scrollTop += d;
+                    const main = document.querySelector('main') || document.querySelector('[role="main"]')
+                        || document.querySelector('.scaffold-layout__main') || document.querySelector('#main');
+                    if (main && main.scrollHeight > main.clientHeight) main.scrollTop += d;
+                    window.scrollBy(0, d);
+                }""",
+                [step, down],
+            )
+        except Exception:
+            pass
+        await asyncio.sleep(0.2)
+
     def scroll(self, direction: str):
         try:
-            if direction == "down":
-                return self._run_coro(self.page.evaluate("window.scrollBy(0, 500)"))
-            else:
-                return self._run_coro(self.page.evaluate("window.scrollBy(0, -500)"))
+            self._run_coro(self._scroll_async(direction))
         except Exception as e:
             print(f"Scroll error: {e}")
-            return None
 
     def screenshot_base64(self):
         if not self.page: return ""
